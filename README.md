@@ -23,6 +23,22 @@ Self-contained HTML files (interactive packing lists, custom dashboards, etc.) r
 
 Drop the folder into `<vault>/.obsidian/plugins/obsidian-html-state-sync/` and enable it in Settings → Community plugins. To sync to other devices via Obsidian Sync, enable **Settings → Sync → Sync community plugins** and **Sync HTML files** (or "Sync all other file types").
 
+## Development
+
+Edit `main.js` and `manifest.json` in this repo; they get copied into your vault's plugin folder for testing. Pair with the [Hot Reload](https://github.com/pjeby/hot-reload) plugin so Obsidian restarts the plugin automatically on file change.
+
+```powershell
+# One-shot deploy:
+pwsh scripts/deploy.ps1
+
+# Or run the watcher (deploys on every save):
+pwsh scripts/watch.ps1
+```
+
+By default these write to `C:\Vaults\My Vault (synced)\.obsidian\plugins\obsidian-html-state-sync`. Override with `$env:VAULT_PLUGIN_DIR`.
+
+The deploy script also touches a `.hotreload` marker file in the vault plugin folder, which is the convention Hot Reload uses to identify plugins it should watch.
+
 ## Authoring an HTML file that participates
 
 Add to `<head>`:
