@@ -1,44 +1,24 @@
 // Self-contained test for the plugin's applyState write-back logic.
-// Re-implements the function here so the test runs in Node (no Obsidian /
-// DOMParser needed). Mirrors main.js precisely; if you change the algorithm
-// there, mirror it here.
+// Re-implements the function here so the test runs in Node (no Obsidian).
+// Mirrors main.js precisely; if you change the algorithm there, mirror it here.
 
 const fs = require('fs');
 const path = require('path');
 const assert = require('assert');
 
-const MARKER_RE = /<meta\s+name=["']obsidian-html-state-sync["']/i;
-
-// Node-friendly stand-in for `.item input[type="checkbox"]` enumeration +
-// item-name resolution. Mirrors textContent.trim() on the .item-name div.
-function extractItemNames(html) {
-  const re = /<div class="item-name">([\s\S]*?)<\/div>/g;
-  const names = [];
-  let m;
-  while ((m = re.exec(html)) !== null) {
-    const text = m[1].replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').trim();
-    names.push(text);
-  }
-  return names;
-}
-
-function applyState(html, state) {
-  if (!MARKER_RE.test(html)) return html;
-
-  const names = extractItemNames(html);
-  const desired = names.map((name, idx) => {
-    const key = `${idx}-${name.slice(0, 40)}`;
-    return !!state[key];
-  });
+// ── Mirror of applyState in main.js ──────────────────────────────────────
+function applyState(html, desired) {
+  if (!Array.isArray(desired)) return html;
 
   const tagRe = /<input\b[^>]*type=["']checkbox["'][^>]*>/gi;
   const matches = [...html.matchAll(tagRe)];
+  if (matches.length !== desired.length) return html; // strict count gate
+
   let result = '';
   let lastEnd = 0;
   let changed = false;
 
   matches.forEach((m, i) => {
-    if (i >= desired.length) return;
     const offset = m.index;
     const match = m[0];
     const want = desired[i];
@@ -59,48 +39,76 @@ function applyState(html, state) {
   return changed ? result : html;
 }
 
-// ── Run ────────────────────────────────────────────────────────────────
+const BOX_RE = /<input\b[^>]*type=["']checkbox["'][^>]*>/gi;
+const boxes = (s) => s.match(BOX_RE) || [];
+
+// ── Run ───────────────────────────────────────────────────────────────────
 const FIXTURE = path.join(__dirname, 'fixture.html');
 const original = fs.readFileSync(FIXTURE, 'utf8');
 
-const names = extractItemNames(original);
-const tagCount = (original.match(/<input\b[^>]*type=["']checkbox["'][^>]*>/gi) || []).length;
-assert.strictEqual(names.length, tagCount, 'name count == checkbox count');
-console.log(`PASS: fixture has ${names.length} items, ${tagCount} checkboxes (1:1).`);
+const tagCount = boxes(original).length;
+assert.strictEqual(tagCount, 5, 'fixture has 5 checkboxes');
+console.log(`PASS: fixture has ${tagCount} checkboxes.`);
 
-// Check items 0, 2, 4.
-const targets = [0, 2, 4];
-const state = {};
-targets.forEach((i) => { state[`${i}-${names[i].slice(0, 40)}`] = true; });
-
-const after = applyState(original, state);
-const afterTags = after.match(/<input\b[^>]*type=["']checkbox["'][^>]*>/gi) || [];
-afterTags.forEach((tag, i) => {
+// Check boxes 0, 2, 4 (positional, document order).
+const desired = [true, false, true, false, true];
+const after = applyState(original, desired);
+boxes(after).forEach((tag, i) => {
   const hasChecked = /\bchecked\b/i.test(tag);
-  assert.strictEqual(hasChecked, targets.includes(i),
-    `checkbox #${i} (${names[i]}): expected checked=${targets.includes(i)}, got ${hasChecked}`);
+  assert.strictEqual(hasChecked, desired[i],
+    `checkbox #${i}: expected checked=${desired[i]}, got ${hasChecked}`);
 });
 console.log('PASS: only the requested checkboxes are flipped to checked.');
 
 // Bytes outside checkbox tags must be untouched.
-const blank = (s) => s.replace(/<input\b[^>]*type=["']checkbox["'][^>]*>/gi, '<<<BOX>>>');
+const blank = (s) => s.replace(BOX_RE, '<<<BOX>>>');
 assert.strictEqual(blank(after), blank(original), 'no bytes changed outside checkbox tags');
 console.log('PASS: file is byte-identical outside the modified <input> tags.');
 
 // Idempotent.
-assert.strictEqual(applyState(after, state), after, 're-applying same state is a no-op');
+assert.strictEqual(applyState(after, desired), after, 're-applying same state is a no-op');
 console.log('PASS: applyState is idempotent.');
 
-// Clearing removes every `checked`.
-const cleared = applyState(after, {});
-const stillChecked = (cleared.match(/<input\b[^>]*type=["']checkbox["'][^>]*>/gi) || [])
-  .filter((t) => /\bchecked\b/i.test(t)).length;
+// Clearing (all-false) removes every `checked`.
+const cleared = applyState(after, [false, false, false, false, false]);
+const stillChecked = boxes(cleared).filter((t) => /\bchecked\b/i.test(t)).length;
 assert.strictEqual(stillChecked, 0, 'clearing state removes all checked attrs');
-console.log('PASS: clearing state removes all checked attributes.');
+console.log('PASS: all-false state removes all checked attributes.');
 
-// Marker absent → no-op.
-const noMarker = original.replace(MARKER_RE, '<meta name="other"');
-assert.strictEqual(applyState(noMarker, state), noMarker, 'no write without opt-in marker');
-console.log('PASS: applyState refuses to write when meta marker is absent.');
+// ── Count gate: mismatch → refuse to write ─────────────────────────────────
+// Source has a hidden <template> checkbox that the rendered DOM would not
+// report, so the reported count (5) < source count (6). Must no-op.
+const withTemplate = original.replace(
+  '</ul>',
+  '</ul>\n<template><input type="checkbox"></template>'
+);
+assert.strictEqual(boxes(withTemplate).length, 6, 'template adds a 6th source checkbox');
+assert.strictEqual(applyState(withTemplate, desired), withTemplate,
+  'count mismatch (5 reported vs 6 in source) must not write');
+console.log('PASS: count mismatch refuses to write (no partial-prefix corruption).');
+
+// Too many reported relative to source also no-ops.
+assert.strictEqual(applyState(original, [true, true, true, true, true, true]), original,
+  'more reported than source must not write');
+console.log('PASS: over-count also refuses to write.');
+
+// ── Removal regex covers both bare and valued `checked` ─────────────────────
+const valued = '<input type="checkbox" checked="checked"><input type="checkbox" checked>';
+const off = applyState(valued, [false, false]);
+assert.strictEqual(/\bchecked\b/i.test(off), false, 'removes checked="checked" and bare checked');
+console.log('PASS: removes both checked="checked" and bare checked.');
+
+// ── Minified single-line HTML (quoted attrs, no whitespace) ─────────────────
+const mini = '<div><input type="checkbox"><input type="checkbox"><input type="checkbox"></div>';
+const miniOn = applyState(mini, [false, true, false]);
+const miniBoxes = boxes(miniOn);
+assert.strictEqual(/\bchecked\b/i.test(miniBoxes[0]), false, 'mini #0 unchecked');
+assert.strictEqual(/\bchecked\b/i.test(miniBoxes[1]), true, 'mini #1 checked');
+assert.strictEqual(/\bchecked\b/i.test(miniBoxes[2]), false, 'mini #2 unchecked');
+console.log('PASS: minified single-line HTML patched correctly.');
+
+// Non-array input is a no-op (defensive).
+assert.strictEqual(applyState(original, null), original, 'non-array desired is a no-op');
+console.log('PASS: non-array state is a no-op.');
 
 console.log('\nAll checks passed.');
