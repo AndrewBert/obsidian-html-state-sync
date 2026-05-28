@@ -3,16 +3,47 @@
 const obsidian = require('obsidian');
 
 const MSG_TYPE = 'obsidian-html-state-sync';
-const MARKER_RE = /<meta\s+name=["']obsidian-html-state-sync["']/i;
 const DEBOUNCE_MS = 250;
+
+// The reporter. Injected by the plugin into each rendered HTML iframe (HTML
+// Reader's UnestrictedMode renders srcdoc with no sandbox, so the iframe is
+// same-origin and we can inject). It runs *inside* the iframe and posts the
+// checkbox states as a positional boolean array, in document order, on change.
+// Nothing is pasted into the user's HTML files — this lives in the plugin.
+const REPORTER_SRC = `(function () {
+  var TYPE = ${JSON.stringify(MSG_TYPE)};
+  function snapshot() {
+    return [].map.call(
+      document.querySelectorAll('input[type="checkbox"]'),
+      function (cb) { return cb.checked; }
+    );
+  }
+  function post() {
+    try { window.parent.postMessage({ type: TYPE, state: snapshot() }, '*'); } catch (e) {}
+  }
+  document.addEventListener('change', post, true);
+})();`;
 
 class HtmlStateSyncPlugin extends obsidian.Plugin {
   async onload() {
     this.debouncers = new Map();
     this.pending = new Map();
+
+    // iframe discovery / injection bookkeeping
+    this.observers = new Map();        // containerEl -> MutationObserver
+    this.iframeLoaders = new Set();    // { iframe, handler } for cleanup
+    this.handledIframes = new WeakSet(); // iframes we've attached a load handler to
+    this.injectedDocs = new WeakSet(); // documents we've already injected into
+
     this.onMessage = this.onMessage.bind(this);
     window.addEventListener('message', this.onMessage);
     this.register(() => window.removeEventListener('message', this.onMessage));
+
+    const rescan = () => this.scanLeaves();
+    this.registerEvent(this.app.workspace.on('layout-change', rescan));
+    this.registerEvent(this.app.workspace.on('active-leaf-change', rescan));
+    this.app.workspace.onLayoutReady(rescan);
+
     console.log('[html-state-sync] loaded');
   }
 
@@ -20,13 +51,76 @@ class HtmlStateSyncPlugin extends obsidian.Plugin {
     for (const t of this.debouncers.values()) clearTimeout(t);
     this.debouncers.clear();
     this.pending.clear();
+
+    for (const obs of this.observers.values()) obs.disconnect();
+    this.observers.clear();
+
+    for (const { iframe, handler } of this.iframeLoaders) {
+      try { iframe.removeEventListener('load', handler); } catch (e) { /* gone */ }
+    }
+    this.iframeLoaders.clear();
   }
 
+  // ── iframe discovery ────────────────────────────────────────────────────
+  scanLeaves() {
+    this.app.workspace.iterateAllLeaves((leaf) => {
+      const view = leaf.view;
+      if (!view || !view.containerEl) return;
+      const file = view.file;
+      if (!file || (file.extension !== 'html' && file.extension !== 'htm')) return;
+      this.observeContainer(view.containerEl);
+    });
+  }
+
+  observeContainer(containerEl) {
+    if (!this.observers.has(containerEl)) {
+      // Watch for iframe insertion AND in-place re-renders (HTML Reader can
+      // swap the iframe without firing a workspace event).
+      const obs = new MutationObserver(() => this.processContainer(containerEl));
+      obs.observe(containerEl, { childList: true, subtree: true });
+      this.observers.set(containerEl, obs);
+    }
+    this.processContainer(containerEl);
+  }
+
+  processContainer(containerEl) {
+    const iframes = containerEl.querySelectorAll('iframe');
+    for (const iframe of iframes) this.attachIframe(iframe);
+  }
+
+  attachIframe(iframe) {
+    if (!this.handledIframes.has(iframe)) {
+      this.handledIframes.add(iframe);
+      const handler = () => this.injectIntoIframe(iframe);
+      iframe.addEventListener('load', handler);
+      this.iframeLoaders.add({ iframe, handler });
+    }
+    // Inject now in case the iframe is already loaded (load already fired).
+    this.injectIntoIframe(iframe);
+  }
+
+  injectIntoIframe(iframe) {
+    try {
+      const doc = iframe.contentDocument;
+      if (!doc) return;                       // cross-origin / not ready
+      if (this.injectedDocs.has(doc)) return; // once per document instance
+      const mount = doc.body || doc.documentElement;
+      if (!mount) return;
+      this.injectedDocs.add(doc);
+      const script = doc.createElement('script');
+      script.textContent = REPORTER_SRC;
+      mount.appendChild(script);
+    } catch (e) {
+      /* cross-origin (iframe got sandboxed) — silently no-op */
+    }
+  }
+
+  // ── message → write-back ────────────────────────────────────────────────
   onMessage(evt) {
     const data = evt && evt.data;
     if (!data || data.type !== MSG_TYPE) return;
     const state = data.state;
-    if (!state || typeof state !== 'object') return;
+    if (!Array.isArray(state)) return;
 
     const file = this.findFileForSource(evt.source);
     if (!file) return;
@@ -77,30 +171,28 @@ class HtmlStateSyncPlugin extends obsidian.Plugin {
   }
 }
 
-function applyState(html, state) {
-  if (!MARKER_RE.test(html)) return html;
-
-  const parser = new DOMParser();
-  const doc = parser.parseFromString(html, 'text/html');
-  const boxes = Array.from(doc.querySelectorAll('.item input[type="checkbox"]'));
-  if (boxes.length === 0) return html;
-
-  const desired = boxes.map((cb, idx) => {
-    const itemEl = cb.closest('.item');
-    const nameEl = itemEl && itemEl.querySelector('.item-name');
-    const name = nameEl ? nameEl.textContent.trim() : '';
-    const key = `${idx}-${name.slice(0, 40)}`;
-    return !!state[key];
-  });
+// Map a positional array of desired checkbox states onto the source string's
+// <input type="checkbox"> tags, in document order, with byte-minimal surgery
+// (no DOMParser round-trip). `desired[i]` is the wanted checked-ness of the
+// i-th checkbox.
+//
+// Strict count gate: if the number of checkboxes the page reported differs
+// from the number of checkbox tags in the source, we refuse to write. A
+// mismatch means the DOM/source ordering can't be trusted (e.g. a <template>
+// or scripted checkbox), and patching a partial prefix would silently mis-map
+// every checkbox after the divergence. Skipping is the safe choice.
+function applyState(html, desired) {
+  if (!Array.isArray(desired)) return html;
 
   const tagRe = /<input\b[^>]*type=["']checkbox["'][^>]*>/gi;
   const matches = [...html.matchAll(tagRe)];
+  if (matches.length !== desired.length) return html;
+
   let result = '';
   let lastEnd = 0;
   let changed = false;
 
   matches.forEach((m, i) => {
-    if (i >= desired.length) return;
     const offset = m.index;
     const match = m[0];
     const want = desired[i];

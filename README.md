@@ -8,16 +8,20 @@ Self-contained HTML files (interactive packing lists, custom dashboards, etc.) r
 
 ## How it works
 
-1. The HTML file opts in via `<meta name="obsidian-html-state-sync" content="v1">`.
-2. The file's own inline `<script>` does `window.parent.postMessage({type:'obsidian-html-state-sync', state:{...}}, '*')` whenever a checkbox toggles.
-3. This plugin listens on `window` for those messages, finds the source iframe via `event.source`, resolves the corresponding `TFile`, debounces ~250 ms, then `vault.process(file, applyState)` writes `checked=""` onto the matching `<input>` tags via in-place string surgery (no DOM round-trip → file bytes outside checkbox tags are untouched).
+There is **nothing to set up per file** — no marker, no script to paste. Just install the plugin and open your HTML files in HTML Reader.
+
+1. The plugin watches for rendered HTML files and **injects a tiny reporter script** into each one's iframe (HTML Reader's *UnestrictedMode* renders the iframe without a `sandbox` attribute, so it's same-origin and injectable).
+2. The injected reporter, running inside the iframe, posts the checkbox states as a positional boolean array (document order) via `window.parent.postMessage` whenever a checkbox toggles.
+3. The plugin resolves the source `TFile` for that iframe, debounces ~250 ms, then `vault.process(file, applyState)` adds/removes `checked` on the matching `<input>` tags via in-place string surgery (no DOM round-trip → file bytes outside checkbox tags are untouched).
 4. Obsidian Sync (or any vault sync) carries the updated file to other devices. Loading the file again on another device just shows the right boxes already checked because the browser respects `<input checked>` natively.
+
+The plugin only ever writes a file you have **open in HTML Reader and actually click a checkbox in** — it never scans or rewrites files in the background.
 
 ## Requires
 
 - Obsidian ≥ 1.4 (for `vault.process`).
-- The [HTML Reader](https://github.com/nuthrash/obsidian-html-plugin) plugin in **UnestrictedMode** (it injects the file's `<script>` into an iframe without a `sandbox` attribute, which is what lets `postMessage` work).
-- The HTML file must include the opt-in `<meta>` marker and post messages on state change.
+- The [HTML Reader](https://github.com/nuthrash/obsidian-html-plugin) plugin in **UnestrictedMode** (it renders the file in an iframe without a `sandbox` attribute, which is what lets the plugin inject the reporter and receive its messages).
+- The plugin installed on each device that should *write* state. Devices without it still *read* state correctly — the browser respects `<input checked>` natively.
 
 ## Install
 
@@ -39,55 +43,21 @@ By default these write to `C:\Vaults\My Vault (synced)\.obsidian\plugins\obsidia
 
 The deploy script also touches a `.hotreload` marker file in the vault plugin folder, which is the convention Hot Reload uses to identify plugins it should watch.
 
-## Authoring an HTML file that participates
-
-Add to `<head>`:
-
-```html
-<meta name="obsidian-html-state-sync" content="v1">
-```
-
-The plugin keys each checkbox by its document-order index plus the first 40 characters of the nearest `.item-name` text content. Your script should use the same scheme when serializing state. Minimal pattern:
-
-```html
-<ul>
-  <li class="item">
-    <label><input type="checkbox"></label>
-    <div class="item-content"><div class="item-name">Passport</div></div>
-  </li>
-  <!-- ...more .item rows... -->
-</ul>
-
-<script>
-  const checkboxes = document.querySelectorAll('.item input[type="checkbox"]');
-  checkboxes.forEach((cb, idx) => {
-    const name = cb.closest('.item').querySelector('.item-name').textContent.trim();
-    cb.dataset.key = `${idx}-${name.slice(0,40)}`;
-  });
-  function saveState() {
-    const state = {};
-    checkboxes.forEach(cb => { if (cb.checked) state[cb.dataset.key] = true; });
-    window.parent.postMessage({ type: 'obsidian-html-state-sync', state }, '*');
-  }
-  checkboxes.forEach(cb => cb.addEventListener('change', saveState));
-</script>
-```
-
-No load step is needed — `<input checked>` rendered by the browser is the initial state.
-
 ## Tests
 
 ```
 node test/applyState.test.js
 ```
 
-Runs the write-back logic against a synthetic fixture. Validates: correct checkboxes flipped, byte-identical outside checkbox tags, idempotent, clear-all works, marker-gating works.
+Runs the write-back logic against a synthetic fixture. Validates: correct checkboxes flipped (positional), byte-identical outside checkbox tags, idempotent, clear-all, and the count gate (refuses to write when the reported checkbox count differs from the source's).
 
 ## Limitations
 
-- Checkbox state only — text inputs, selects, and textareas are not yet handled.
-- Last-write-wins on sync conflict (same model as markdown checkboxes).
-- Identifies the source iframe by walking the workspace; if a future Obsidian version changes leaf structure, the lookup may need a fallback.
+- **Checkbox state only.** Text inputs, selects, textareas, and `<details>` are a documented follow-up, not yet handled.
+- **Positional mapping.** Checkboxes are matched by document order. This is correct for static HTML. If a file's rendered checkbox count differs from the source (e.g. a `<template>` or scripted checkbox), the plugin safely **skips** that file rather than risk mis-mapping — so such files won't sync.
+- **Depends on HTML Reader's no-sandbox rendering.** Injection and reading both require same-origin access to the iframe. If a future HTML Reader version sandboxes the iframe, sync will silently stop working.
+- **Last-write-wins** on simultaneous device edits — same conflict behavior as markdown checkboxes.
+- Identifies the source iframe by walking the workspace; if a future Obsidian version (or Mobile) changes leaf structure, the lookup may need a fallback.
 
 ## License
 
