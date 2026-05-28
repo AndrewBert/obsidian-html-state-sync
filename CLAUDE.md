@@ -4,11 +4,11 @@ Guidance for Claude Code when working in this repo.
 
 ## What this is
 
-An Obsidian community plugin (`obsidian-html-state-sync`) that syncs checkbox state from rendered HTML files back to the source `.html` file. Pairs with the [HTML Reader](https://github.com/nuthrash/obsidian-html-plugin) plugin (Nuthrash) in its "UnestrictedMode" — that plugin renders HTML files via `iframe.srcdoc=` with no sandbox attribute, which makes the iframe same-origin so this plugin can **inject a reporter script** into it (and receive its `postMessage`s).
+An Obsidian community plugin (`obsidian-html-state-sync`) that syncs interactive form state from rendered HTML files back to the source `.html` file. Supported fields: **checkboxes, radio buttons, text-like inputs (text/number/email/url/tel/search/date), `<textarea>`, single `<select>`, and `<details>` open/closed.** Pairs with the [HTML Reader](https://github.com/nuthrash/obsidian-html-plugin) plugin (Nuthrash) in its "UnestrictedMode" — that plugin renders HTML files via `iframe.srcdoc=` with no sandbox attribute, which makes the iframe same-origin so this plugin can **inject a reporter script** into it (and receive its `postMessage`s).
 
-**Zero per-file setup.** The user pastes nothing into their HTML files — no opt-in marker, no script. The plugin injects the reporter itself. It only writes a file the user has open in HTML Reader *and* clicks a checkbox in; it never scans or rewrites files in the background.
+**Zero per-file setup.** The user pastes nothing into their HTML files — no opt-in marker, no script. The plugin injects the reporter itself. It only writes a file the user has open in HTML Reader *and* interacts with a field in; it never scans or rewrites files in the background.
 
-State lives in the file itself — `<input checked>` attributes are the source of truth. No JSON sidecar, no `data.json`, no `localStorage`. The file is what syncs across devices.
+State lives in the file itself — `<input checked>`, `value="…"`, `<textarea>` content, `<option selected>`, and `<details open>` are the source of truth. No JSON sidecar, no `data.json`, no `localStorage`. The file is what syncs across devices.
 
 ## Layout
 
@@ -16,7 +16,7 @@ State lives in the file itself — `<input checked>` attributes are the source o
 manifest.json   Obsidian plugin manifest. Bump `version` for releases.
 main.js         The entire plugin. Plain CommonJS — no build step.
 test/
-  fixture.html  Self-contained 5-checkbox HTML for tests
+  fixture.html  Self-contained mixed-field HTML (checkbox/radio/text/textarea/select/details) for tests
   applyState.test.js  `node test/applyState.test.js` — must pass before commits
 scripts/
   deploy.ps1    Copy main.js + manifest.json into vault plugin folder
@@ -31,7 +31,7 @@ There is **no build step**, no TypeScript, no esbuild, no `package.json`. Resist
                 inject reporter on load
 this plugin ──────────────────────────────►  iframe (srcdoc, no sandbox)
      ▲                                              │
-     │  postMessage({type, state:[bool,...]})       │ reporter posts on checkbox change
+     │  postMessage({type, state:[{k,v},...]})      │ reporter posts on change / toggle
      └──────────────────────────────────────────────┘
      │
      └─ findFileForSource → debounce(250ms) → vault.process(file, applyState) → source .html
@@ -39,21 +39,23 @@ this plugin ──────────────────────�
 
 - **Discovery:** `main.js` finds rendered HTML views by walking `iterateAllLeaves` (on `layout-change` / `active-leaf-change` / `onLayoutReady`) and attaches a `MutationObserver` to each HTML view's `containerEl` so it also catches in-place iframe re-renders that fire no workspace event.
 - **Injection:** on each iframe `load`, the plugin appends a `<script>` (the `REPORTER_SRC` constant) into `iframe.contentDocument`. Dedup is per-document (a fresh document each render). Requires same-origin access — works because the iframe is un-sandboxed.
-- **Reporting:** the injected reporter, running inside the iframe, reads `input[type="checkbox"]` in document order and posts `{type:'obsidian-html-state-sync', state:[bool,...]}` (a **positional boolean array**) on `change`.
+- **Reporting:** the injected reporter, running inside the iframe, walks `input, textarea, select, details` in document order, skips non-syncable fields (see the contract below), and posts `{type:'obsidian-html-state-sync', state:[{k,v},...]}` on `change` (form fields) and `toggle` (`<details>`). Each entry is `{ k: kind, v: value }` — `k` ∈ `checkbox|radio|text|textarea|select|details`; `v` is a boolean (checkbox/radio/details) or a string (text/textarea/select).
 - **Write-back:** the plugin matches `event.source` against `iframe.contentWindow` to resolve the `TFile`, debounces, and calls `app.vault.process(file, applyState)`.
 
-There is **no keying contract** and no `${idx}-${name}` scheme anymore. One party (the plugin) controls both the read (reporter, document order) and the write (`applyState`, source order), so checkboxes map **positionally**. Nothing in the file needs to agree with anything in the plugin.
+There is **no keying contract** and no `${idx}-${name}` scheme. One party (the plugin) controls both the read (reporter, document order) and the write (`applyState`, source order), so fields map **positionally**. Nothing in the file needs to agree with anything in the plugin.
+
+**Reporter ↔ patcher contract.** Positional mapping only holds if the reporter (DOM walk) and `applyState` (raw-string walk) enumerate the *same ordered set of fields*. They must change together. Both classify by the **raw `type` attribute** (not `el.type`, which normalizes unknown types to `text`) and both **skip identically**: `password`, `hidden`, `button`, `submit`, `reset`, `image`, `file`, any input type outside the text-like allowlist, and `<select multiple>`. If they ever diverge, the count/kind gates (below) make the plugin refuse the whole write rather than mis-map.
 
 ## `applyState` design
 
-`applyState(html, desired)` takes the positional boolean array and patches the source string in place. It does **not** use DOMParser at all (the old read-side DOMParser is gone — the reporter does the DOM reading inside the iframe). Never parse and re-serialize the whole file: that churns whitespace, entity encoding, and attribute quoting, causing huge diffs and sync conflicts. Instead:
+`applyState(html, desired)` takes the positional `{k,v}[]` array and patches the source string in place. It does **not** use DOMParser at all (the reporter does all DOM reading inside the iframe). Never parse and re-serialize the whole file: that churns whitespace, entity encoding, and attribute quoting, causing huge diffs and sync conflicts. The flow:
 
-1. Walk the source with a regex for `<input ... type="checkbox" ...>` tags (note: requires **quoted** `type`, e.g. `type="checkbox"`).
-2. **Strict count gate:** if the number of source checkbox tags ≠ `desired.length`, return the input unchanged and write nothing. A mismatch means DOM/source ordering can't be trusted (a `<template>` or scripted checkbox), and a partial-prefix patch would silently mis-map every checkbox after the divergence. Skipping is the safe choice.
-3. Add/remove `checked` per `desired[i]`, in place.
+1. **`tokenize(html)`** walks the source once, in document order, emitting one token per syncable field. It first computes **dead zones** (`<script>`/`<style>` bodies and `<!-- -->` comments via linear `indexOf`) so HTML-as-text there is ignored. A single **opening-tag-only** master regex (`/<(input|textarea|select|details)\b[^>]*>/gi`) finds candidates — **no lazy `[\s\S]*?` spans** (those are a ReDoS hazard on large minified files). For `<textarea>`/`<select>`, the close tag and span are resolved with `indexOf`, and `master.lastIndex` is advanced past the close so inner text/`<option>`s (or a literal `<input>` typed inside a textarea) are swallowed, not tokenized. Inputs are classified by their raw `type` attribute against the allowlist; non-syncable types and `<select multiple>` are skipped. Malformed input (unterminated dead zone or textarea/select) → `tokenize` returns `null`.
+2. **Two gates — both refuse the *whole* write** (return `html` unchanged): the **count gate** (`tokens.length !== desired.length`) and the **kind gate** (any `tokens[i].kind !== desired[i].k`). A mismatch means DOM/source ordering can't be trusted (a `<template>`, scripted field, etc.), and a partial-prefix patch would silently mis-map every field after the divergence. Skipping is the safe choice.
+3. **`patchOne`** applies per-kind, byte-minimal surgery: `setBoolAttr` (checked/open/selected), `setValueAttr` (text), `setTextareaInner` (textarea), `setSelect` (move `selected` among options). Helpers use a **precise attribute regex** (`boolAttrRe`) that requires leading whitespace so `data-checked`/`value="checked"` never false-match, and **decode-and-compare** (`decodeEntities`) so values already written stay byte-identical (idempotent, no sync churn). The only **value-level** skips (not whole-write refusals) are `<select>` with no matching option and any already-equal value.
 4. Return the original string unchanged when nothing actually changed (idempotent).
 
-Net effect: the file is byte-identical outside the few attribute changes. The offline test asserts this. There is **no opt-in marker** — every HTML file the user interacts with is eligible; the count gate plus "only write on actual change" is the only safety.
+Net effect: the file is byte-identical outside the touched field tokens. The offline test asserts this (via `gaps()`). There is **no opt-in marker** — every HTML file the user interacts with is eligible; the gates plus "only write on actual change" are the only safety.
 
 ## Dev loop
 
@@ -73,7 +75,7 @@ Override the vault path with `$env:VAULT_PLUGIN_DIR` if testing in a different v
 node test/applyState.test.js
 ```
 
-Run before every commit. The test file re-implements `applyState` standalone (it's a pure function of `(html, desired[])`, no Obsidian/DOM needed). If you change `applyState` in `main.js`, mirror the change in `test/applyState.test.js`. The test covers: correct checkboxes flipped (positional), no collateral byte changes, idempotency, clear-all, the count gate (mismatch → no write), and both `checked`/`checked="checked"` removal.
+Run before every commit. The test file re-implements `applyState` **and all its helpers** standalone (they're pure functions of `(html, desired[])`, no Obsidian/DOM needed). If you change `applyState` or any helper (`tokenize`, `deadZones`, `boolAttrRe`, `setBoolAttr`, `getAttr`, `setValueAttr`, `setTextareaInner`, `setSelect`, `decodeEntities`, …) in `main.js`, **mirror the change in `test/applyState.test.js`**. The test covers all field kinds positionally, byte-identity outside touched tokens, idempotency, the count and kind gates, attribute false-match regressions (`data-checked` etc.), value escaping + decode-compare, the `</textarea>` neutralization, the textarea leading-newline quirk, select-by-value/by-text/optgroup/no-match, dead-zone masking (`<script>`/`<style>`/comments), malformed-input refusal, and a ReDoS timing guard.
 
 ## Releasing
 
@@ -87,15 +89,18 @@ gh release create v0.x.0 main.js manifest.json
 ## Things to avoid
 
 - **No build step** — keep main.js as plain JS that Obsidian can `require()` directly.
-- **No DOMParser round-trip** for writes — `applyState` is pure regex string surgery (see above).
+- **No DOMParser round-trip** for writes — `applyState` is pure regex/`indexOf` string surgery (see above).
 - **No state stored outside the file** — no `data.json`, no localStorage, no settings UI for state. The file is the state.
-- **Don't generalize prematurely.** Checkbox-only is the entire current scope. The next step (a documented follow-up) is universal field types — text inputs / selects / textareas / radios / `<details>` — but it should land deliberately, not by accident.
+- **Keep the reporter and `applyState` in lockstep.** They share a classification/skip contract; changing one kind, allowlist entry, or skip rule on one side without the other breaks positional mapping (the gates will then refuse writes). The test mirrors `applyState` — keep it in sync too.
+- **No lazy `[\s\S]*?` spans in the tokenizer regex** — resolve `<textarea>`/`<select>`/dead-zone extents with `indexOf` instead. Lazy spans on large minified files are a ReDoS hazard (there's a timing test guarding this).
 - **Don't sandbox the iframe.** The plugin depends on HTML Reader's UnestrictedMode (no sandbox attribute) for *both* injecting the reporter and reading the iframe. If sandboxing ever lands upstream, injection and reading both break — sync silently stops.
 
 ## Known limitations
 
-- **Positional mapping.** Checkboxes map by document order. Correct for static HTML. If a file's rendered checkbox count differs from the source (e.g. a `<template>` or scripted checkbox), the count gate makes the plugin **skip** the file rather than mis-map — so such files won't sync.
-- **No opt-in.** Any HTML file the user opens in HTML Reader and clicks a checkbox in gets written. The plugin never touches files in the background, but it also won't protect a "read-only" HTML file (template, answer-key, downloaded page) from a stray click.
+- **Positional mapping.** Fields map by document order. Correct for static HTML. If a file's rendered field set differs from the source (e.g. a `<template>`, scripted field, or markup that only the DOM/only the source contains), the count/kind gates make the plugin **skip** the file rather than mis-map — so such files won't sync.
+- **No opt-in.** Any HTML file the user opens in HTML Reader and interacts with a field in gets written. With text inputs/textareas this means a stray keystroke (not just a stray click) can write. The plugin never touches files in the background, but it also won't protect a "read-only" HTML file (template, answer-key, downloaded page) from being edited.
+- **Text/textarea commit on blur/Enter.** The reporter fires on `change`, not on every keystroke, to avoid per-keystroke write/sync churn. Editing a field and then closing the view *without blurring it* loses that last edit. (`<details>` uses `toggle`; all other fields commit immediately.)
+- **`<select multiple>` and non-allowlisted input types are not synced** (intentionally — see the reporter contract). Single `<select>` value matches an option by its `value` attr, else its trimmed text; if no option matches the reported value, that one select is left untouched.
 - Identifies the source iframe by walking `app.workspace.iterateAllLeaves` and matching `view.containerEl.contains(iframeEl)`. If Obsidian Mobile's leaf structure differs and this lookup misses, the plugin silently no-ops. Fallback if it bites: include `location.pathname` in the postMessage payload.
 - Last-write-wins on simultaneous device edits — same conflict behavior as markdown checkboxes.
 - Plugin must be installed on each device that should be able to *write* state. Devices without the plugin can still *read* state correctly (the browser respects `<input checked>` natively).

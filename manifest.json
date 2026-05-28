@@ -1,9 +1,9 @@
 {
   "id": "obsidian-html-state-sync",
   "name": "HTML State Sync",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "minAppVersion": "1.4.0",
-  "description": "Persists interactive HTML state (checkboxes) back to the source .html file so it syncs across devices via the vault.",
+  "description": "Persists interactive HTML state (checkboxes, radios, text inputs, textareas, selects, <details>) back to the source .html file so it syncs across devices via the vault.",
   "author": "Andrew Bertino",
   "isDesktopOnly": false
 }
