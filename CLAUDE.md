@@ -69,6 +69,22 @@ Leave it running. Edit `main.js` here; it gets copied into `C:\Vaults\My Vault (
 
 Override the vault path with `$env:VAULT_PLUGIN_DIR` if testing in a different vault.
 
+### macOS
+
+There's no `pwsh`/Windows path on Mac. Instead of copy-on-save, **symlink** the
+repo's files into the vault plugin folder once:
+
+```bash
+scripts/link-mac.sh
+```
+
+This symlinks `main.js` + `manifest.json` into
+`~/ObsidianVault/My awesome vault/.obsidian/plugins/obsidian-html-state-sync/`
+and drops the `.hotreload` marker. Because they're symlinks there's **no watcher
+to keep running** — the vault always sees the repo's current files, and Hot
+Reload restarts the plugin when you save `main.js`. Override the target with
+`VAULT_PLUGIN_DIR=... scripts/link-mac.sh` for a different vault.
+
 ## Tests
 
 ```
