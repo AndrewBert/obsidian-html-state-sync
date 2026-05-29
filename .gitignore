@@ -4,3 +4,5 @@ data.json
 *.log
 .vscode/
 .idea/
+.claude/
+.entire/
