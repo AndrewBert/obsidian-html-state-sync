@@ -53,11 +53,19 @@ const REPORTER_SRC = `(function () {
     }
     return out;
   }
+  var last = ''; // JSON of the last posted snapshot — dedupe so we only post on real change
   function post() {
-    try { window.parent.postMessage({ type: TYPE, state: snapshot() }, '*'); } catch (e) {}
+    var snap = snapshot();
+    var json = JSON.stringify(snap);
+    if (json === last) return; // nothing changed (e.g. a click that toggled nothing)
+    last = json;
+    try { window.parent.postMessage({ type: TYPE, state: snap }, '*'); } catch (e) {}
   }
+  function postSoon() { setTimeout(post, 0); } // run after the page's own handler mutates fields
   document.addEventListener('change', post, true); // checkbox/radio/select/text/textarea (commit)
   document.addEventListener('toggle', post, true); // <details> open/close (does not bubble)
+  document.addEventListener('click', postSoon, true);  // reset/check-all/clear buttons set .checked/.value via JS — fire no 'change'
+  document.addEventListener('reset', postSoon, true);  // native <button type="reset"> / form.reset()
 })();`;
 
 class HtmlStateSyncPlugin extends obsidian.Plugin {
