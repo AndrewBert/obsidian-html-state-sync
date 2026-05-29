@@ -1,47 +1,53 @@
 # HTML State Sync
 
-An Obsidian plugin that persists interactive state from rendered HTML files back to the source `.html` file — so toggling a checkbox on one device shows up on every other device, the same way `- [x]` in markdown does.
+An Obsidian plugin that saves the state of interactive HTML files back into the source `.html` file. Toggle a checkbox on your laptop, and it shows up checked on your phone — the same way `- [x]` does in markdown.
+
+It syncs checkboxes, radio buttons, text-like inputs, `<textarea>`, single `<select>`, and `<details>` open/closed.
 
 ## Why
 
-Self-contained HTML files (interactive packing lists, custom dashboards, etc.) rendered in Obsidian via the [HTML Reader](https://github.com/nuthrash/obsidian-html-plugin) plugin typically persist state in `localStorage`. That's per-device — check items on the laptop, the phone doesn't know. This plugin moves state into the file itself: the `<input checked>` attribute *is* the state, and the vault syncs the file.
+You render a self-contained HTML file — an interactive packing list, a custom dashboard — in Obsidian through the [HTML Reader](https://github.com/nuthrash/obsidian-html-plugin) plugin. By default such files keep their state in `localStorage`, which lives on one device: check an item on the laptop and the phone never hears about it.
+
+This plugin puts the state in the file instead. The `<input checked>` attribute *is* the state, and your vault already syncs the file.
 
 ## How it works
 
-There is **nothing to set up per file** — no marker, no script to paste. Just install the plugin and open your HTML files in HTML Reader.
+There is nothing to set up per file. Install the plugin, open your HTML files in HTML Reader, and use them.
 
-1. The plugin watches for rendered HTML files and **injects a tiny reporter script** into each one's iframe (HTML Reader's *UnestrictedMode* renders the iframe without a `sandbox` attribute, so it's same-origin and injectable).
-2. The injected reporter, running inside the iframe, posts the checkbox states as a positional boolean array (document order) via `window.parent.postMessage` whenever a checkbox toggles.
-3. The plugin resolves the source `TFile` for that iframe, debounces ~250 ms, then `vault.process(file, applyState)` adds/removes `checked` on the matching `<input>` tags via in-place string surgery (no DOM round-trip → file bytes outside checkbox tags are untouched).
-4. Obsidian Sync (or any vault sync) carries the updated file to other devices. Loading the file again on another device just shows the right boxes already checked because the browser respects `<input checked>` natively.
+1. The plugin watches for rendered HTML files and injects a small reporter script into each iframe. HTML Reader's *UnestrictedMode* renders the iframe without a `sandbox` attribute, which keeps it same-origin and lets the plugin inject.
+2. The reporter runs inside the iframe. When you change a field, it reads every field in document order and posts the values to the plugin via `postMessage`.
+3. The plugin matches the message to the source `TFile`, waits 250 ms, then edits the file. It patches the matching tags in place with string surgery — no DOM round-trip — so every byte outside the changed fields stays identical.
+4. Your vault carries the updated file to your other devices. Open it there and the fields already show the right values, because the browser honors `<input checked>`, `value="…"`, and the rest natively.
 
-The plugin only ever writes a file you have **open in HTML Reader and actually click a checkbox in** — it never scans or rewrites files in the background.
+The plugin writes only a file you have open in HTML Reader and change a field in. It never scans or rewrites files in the background.
 
-## Requires
+## Requirements
 
-- Obsidian ≥ 1.4 (for `vault.process`).
-- The [HTML Reader](https://github.com/nuthrash/obsidian-html-plugin) plugin in **UnestrictedMode** (it renders the file in an iframe without a `sandbox` attribute, which is what lets the plugin inject the reporter and receive its messages).
-- The plugin installed on each device that should *write* state. Devices without it still *read* state correctly — the browser respects `<input checked>` natively.
+- Obsidian 1.4 or later (for `vault.process`).
+- The [HTML Reader](https://github.com/nuthrash/obsidian-html-plugin) plugin in **UnestrictedMode**. This renders the file in an un-sandboxed iframe, which is what lets the plugin inject the reporter and read its messages.
+- The plugin installed on every device that should *write* state. Devices without it still *read* state correctly, because the browser honors the saved attributes natively.
 
 ## Install
 
-Drop the folder into `<vault>/.obsidian/plugins/obsidian-html-state-sync/` and enable it in Settings → Community plugins. To sync to other devices via Obsidian Sync, enable **Settings → Sync → Sync community plugins** and **Sync HTML files** (or "Sync all other file types").
+Copy the folder into `<vault>/.obsidian/plugins/obsidian-html-state-sync/` and enable it under Settings → Community plugins. To carry state to other devices through Obsidian Sync, turn on **Settings → Sync → Sync community plugins** and **Sync HTML files** (or "Sync all other file types").
 
 ## Development
 
-Edit `main.js` and `manifest.json` in this repo; they get copied into your vault's plugin folder for testing. Pair with the [Hot Reload](https://github.com/pjeby/hot-reload) plugin so Obsidian restarts the plugin automatically on file change.
+Edit `main.js` and `manifest.json` in this repo; the scripts copy them into your vault's plugin folder. Pair with the [Hot Reload](https://github.com/pjeby/hot-reload) plugin so Obsidian restarts the plugin on every change.
 
 ```powershell
-# One-shot deploy:
+# Deploy once:
 pwsh scripts/deploy.ps1
 
-# Or run the watcher (deploys on every save):
+# Or watch and deploy on every save:
 pwsh scripts/watch.ps1
 ```
 
-By default these write to `C:\Vaults\My Vault (synced)\.obsidian\plugins\obsidian-html-state-sync`. Override with `$env:VAULT_PLUGIN_DIR`.
+These write to `C:\Vaults\My Vault (synced)\.obsidian\plugins\obsidian-html-state-sync` by default. Override with `$env:VAULT_PLUGIN_DIR`.
 
-The deploy script also touches a `.hotreload` marker file in the vault plugin folder, which is the convention Hot Reload uses to identify plugins it should watch.
+On macOS, run `scripts/link-mac.sh` once to symlink the files into the vault instead. The symlinks mean there is no watcher to keep running.
+
+The deploy script also writes a `.hotreload` marker into the plugin folder, the convention Hot Reload uses to find plugins to watch.
 
 ## Tests
 
@@ -49,15 +55,18 @@ The deploy script also touches a `.hotreload` marker file in the vault plugin fo
 node test/applyState.test.js
 ```
 
-Runs the write-back logic against a synthetic fixture. Validates: correct checkboxes flipped (positional), byte-identical outside checkbox tags, idempotent, clear-all, and the count gate (refuses to write when the reported checkbox count differs from the source's).
+Run this before every commit. It exercises the write-back logic against a fixture covering every field kind, and checks that the plugin patches the right fields positionally, leaves every other byte untouched, stays idempotent, and refuses to write when the reported fields don't match the source.
 
 ## Limitations
 
-- **Checkbox state only.** Text inputs, selects, textareas, and `<details>` are a documented follow-up, not yet handled.
-- **Positional mapping.** Checkboxes are matched by document order. This is correct for static HTML. If a file's rendered checkbox count differs from the source (e.g. a `<template>` or scripted checkbox), the plugin safely **skips** that file rather than risk mis-mapping — so such files won't sync.
-- **Depends on HTML Reader's no-sandbox rendering.** Injection and reading both require same-origin access to the iframe. If a future HTML Reader version sandboxes the iframe, sync will silently stop working.
-- **Last-write-wins** on simultaneous device edits — same conflict behavior as markdown checkboxes.
-- Identifies the source iframe by walking the workspace; if a future Obsidian version (or Mobile) changes leaf structure, the lookup may need a fallback.
+- **Positional mapping.** Fields map by document order, which is correct for static HTML. If a file's rendered fields differ from its source — a `<template>`, a scripted field — the plugin skips that file rather than risk mis-mapping, so it won't sync.
+- **No opt-in.** Any HTML file you open in HTML Reader and change a field in gets written. With text fields, a stray keystroke is enough. The plugin won't protect a read-only file (a template, an answer key, a downloaded page) from edits.
+- **Text and textarea fields commit on blur or Enter,** not on every keystroke, to avoid sync churn. Edit a field and close the view without leaving it, and that last edit is lost.
+- **Programmatic changes sync only on click or form reset.** Reset, check-all, and clear buttons work. A field that page JavaScript changes on its own — from a `setTimeout` or `fetch` callback — won't sync, because the plugin does no background polling.
+- **Depends on HTML Reader's un-sandboxed rendering.** Both injecting the reporter and reading the iframe need same-origin access. If a future HTML Reader version sandboxes the iframe, sync stops silently.
+- **`<select multiple>` and non-text input types are not synced** (by design).
+- **Last-write-wins** on simultaneous edits from two devices — the same conflict behavior as markdown checkboxes.
+- The plugin finds the source iframe by walking the workspace. If a future Obsidian version or Mobile changes its leaf structure, this lookup may need a fallback.
 
 ## License
 
