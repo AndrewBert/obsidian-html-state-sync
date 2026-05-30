@@ -85,6 +85,38 @@ to keep running** — the vault always sees the repo's current files, and Hot
 Reload restarts the plugin when you save `main.js`. Override the target with
 `VAULT_PLUGIN_DIR=... scripts/link-mac.sh` for a different vault.
 
+### Debug log (read it off disk)
+
+When `DEBUG` is true, the plugin mirrors its dashboard feed to a plain text file
+at `<plugin dir>/debug.log` — i.e. inside the same vault folder the plugin is
+deployed to:
+
+```
+~/ObsidianVault/My awesome vault/.obsidian/plugins/obsidian-html-state-sync/debug.log   # macOS
+C:\Vaults\My Vault (synced)\.obsidian\plugins\obsidian-html-state-sync\debug.log         # Windows
+```
+
+This exists so the log can be **read directly from the filesystem** (e.g. by a
+coding agent in the dev loop) without opening Obsidian or copy-pasting from the
+panel. The exact resolved path is also printed to the dev console on load
+(`[html-state-sync] debug log: …`). Each line is
+`[hh:mm:ss.mmm] KIND     msg  detail`, one event per line, oldest first.
+
+Two properties make it safe to trust:
+
+- **Fresh per session.** The file is truncated and re-headered on every plugin
+  load, so it only ever holds the *current* session — never stale events from a
+  prior run (Hot Reload restarts count as new sessions, so each reload starts a
+  clean log).
+- **Bounded.** It's rewritten in full from an in-memory ring buffer capped at
+  `LOG_MAX` (2000) events, so it can't grow unbounded. Writes are coalesced on a
+  `LOG_FLUSH_MS` (400 ms) debounce. The dashboard **Clear** button truncates the
+  file too.
+
+The disk log is **diagnostics, not state** — it's the one allowed exception to
+"no files outside the source HTML," and it's entirely behind the `DEBUG` flag, so
+a release build (`DEBUG = false`) writes nothing.
+
 ## Tests
 
 ```
@@ -106,7 +138,7 @@ gh release create v0.x.0 main.js manifest.json
 
 - **No build step** — keep main.js as plain JS that Obsidian can `require()` directly.
 - **No DOMParser round-trip** for writes — `applyState` is pure regex/`indexOf` string surgery (see above).
-- **No state stored outside the file** — no `data.json`, no localStorage, no settings UI for state. The file is the state.
+- **No state stored outside the file** — no `data.json`, no localStorage, no settings UI for state. The file is the state. (The `DEBUG` disk log at `<plugin dir>/debug.log` is the lone exception, and it's *diagnostics*, not state — it's never read back into sync, and a release build with `DEBUG = false` writes nothing.)
 - **Keep the reporter and `applyState` in lockstep.** They share a classification/skip contract; changing one kind, allowlist entry, or skip rule on one side without the other breaks positional mapping (the gates will then refuse writes). The test mirrors `applyState` — keep it in sync too.
 - **No lazy `[\s\S]*?` spans in the tokenizer regex** — resolve `<textarea>`/`<select>`/dead-zone extents with `indexOf` instead. Lazy spans on large minified files are a ReDoS hazard (there's a timing test guarding this).
 - **Don't sandbox the iframe.** The plugin depends on HTML Reader's UnestrictedMode (no sandbox attribute) for *both* injecting the reporter and reading the iframe. If sandboxing ever lands upstream, injection and reading both break — sync silently stops.

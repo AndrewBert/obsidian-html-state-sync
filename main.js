@@ -6,13 +6,26 @@ const MSG_TYPE = 'obsidian-html-state-sync';
 const DEBOUNCE_MS = 250;
 
 // ── Dev dashboard ──────────────────────────────────────────────────────────
-// A developer-only side panel that shows the sync pipeline live. Flip DEBUG to
-// false (or delete this flag, the DebugView class, and the DASHBOARD_CSS const)
-// for a release build — normal users don't need the ribbon icon or the panel.
-// When DEBUG is false, emit() is a no-op, so there's zero runtime cost.
+// A developer-only side panel that shows the sync pipeline live, PLUS a plain
+// debug.log file written into the plugin folder so the log can be read off disk
+// (e.g. by a coding agent in the local dev loop) without going through the UI.
+// Flip DEBUG to false (or delete this flag, the DebugView class, and the
+// DASHBOARD_CSS const) for a release build — normal users don't need the ribbon
+// icon, the panel, or the log file. When DEBUG is false, emit() is a no-op, so
+// there's zero runtime cost.
 const DEBUG = true;
 const VIEW_TYPE = 'html-state-sync-debug';
 const FEED_MAX = 250;
+
+// Disk log. The file lives at `<plugin dir>/debug.log` and mirrors the dashboard
+// feed, but keeps more history (LOG_MAX) and survives the panel being closed —
+// it's meant to be tailed/read directly from the filesystem during dev. It is
+// rewritten in full from an in-memory ring (so it can never grow unbounded) and
+// truncated on every plugin load (so it never carries stale data from a prior
+// session). Writes are coalesced on a short debounce to avoid disk churn.
+const LOG_FILE = 'debug.log';
+const LOG_MAX = 2000;
+const LOG_FLUSH_MS = 400;
 
 // The reporter. Injected by the plugin into each rendered HTML iframe (HTML
 // Reader's UnestrictedMode renders srcdoc with no sandbox, so the iframe is
@@ -85,6 +98,12 @@ class HtmlStateSyncPlugin extends obsidian.Plugin {
     this.feedListeners = new Set();
     this.stats = { injected: 0, lastWrite: null };
 
+    // Disk-log bookkeeping (only used when DEBUG; see setupLogFile).
+    this.fileLog = [];          // ring buffer the on-disk file is rendered from
+    this.logReady = false;      // false until the file is initialised (or if it failed)
+    this.logFlushTimer = null;  // debounce handle for coalesced writes
+    this.logSessionStart = '';  // ISO timestamp pinned in the file header
+
     this.onMessage = this.onMessage.bind(this);
     window.addEventListener('message', this.onMessage);
     this.register(() => window.removeEventListener('message', this.onMessage));
@@ -94,7 +113,10 @@ class HtmlStateSyncPlugin extends obsidian.Plugin {
     this.registerEvent(this.app.workspace.on('active-leaf-change', rescan));
     this.app.workspace.onLayoutReady(rescan);
 
-    if (DEBUG) this.setupDashboard();
+    if (DEBUG) {
+      this.setupDashboard();
+      this.setupLogFile();
+    }
 
     console.log('[html-state-sync] loaded');
     this.emit('load', 'plugin loaded');
@@ -125,7 +147,47 @@ class HtmlStateSyncPlugin extends obsidian.Plugin {
     workspace.revealLeaf(leaf);
   }
 
-  // Record one pipeline event and push it to any open dashboard panel.
+  // ── disk log ──────────────────────────────────────────────────────────────
+  // Resolve the log path under the plugin folder and start a fresh file for this
+  // session. Truncating on load is deliberate: it guarantees the file only ever
+  // holds the current session, so a reader never picks up stale data.
+  setupLogFile() {
+    const dir = this.manifest && this.manifest.dir;
+    if (!dir) return; // no resolvable plugin dir — skip the file, keep the panel
+    this.logPath = dir + '/' + LOG_FILE;
+    this.logSessionStart = new Date().toISOString();
+    this.app.vault.adapter.write(this.logPath, this.logHeader()).then(() => {
+      this.logReady = true;
+      console.log('[html-state-sync] debug log:', this.logPath);
+    }).catch((e) => {
+      console.error('[html-state-sync] could not start debug log:', e);
+    });
+  }
+
+  logHeader() {
+    return '# html-state-sync debug log — session started ' + this.logSessionStart +
+      ' (keeps the last ' + LOG_MAX + ' events)\n';
+  }
+
+  // Coalesce file writes: a burst of events flushes once. We rewrite the whole
+  // file from the ring buffer rather than appending, so the file stays bounded.
+  scheduleLogFlush() {
+    if (!this.logReady || this.logFlushTimer) return;
+    this.logFlushTimer = setTimeout(() => {
+      this.logFlushTimer = null;
+      this.flushLog();
+    }, LOG_FLUSH_MS);
+  }
+
+  flushLog() {
+    if (!this.logReady) return Promise.resolve();
+    const body = this.logHeader() + this.fileLog.map(formatLogLine).join('\n') +
+      (this.fileLog.length ? '\n' : '');
+    return this.app.vault.adapter.write(this.logPath, body)
+      .catch((e) => console.error('[html-state-sync] debug log write failed:', e));
+  }
+
+  // Record one pipeline event and push it to any open dashboard panel + the log.
   emit(kind, msg, detail) {
     if (!DEBUG) return;
     const entry = { time: stamp(true), kind, msg, detail: detail || '' };
@@ -134,9 +196,17 @@ class HtmlStateSyncPlugin extends obsidian.Plugin {
     for (const fn of this.feedListeners) {
       try { fn(entry); } catch (e) { /* view detached */ }
     }
+    this.fileLog.push(entry);
+    if (this.fileLog.length > LOG_MAX) this.fileLog.shift();
+    this.scheduleLogFlush();
   }
 
   onunload() {
+    // Flush any buffered log entries before we go (fire-and-forget — onunload
+    // can't await), so the file reflects the final state of the session.
+    if (this.logFlushTimer) { clearTimeout(this.logFlushTimer); this.logFlushTimer = null; }
+    if (this.logReady) this.flushLog();
+
     for (const t of this.debouncers.values()) clearTimeout(t);
     this.debouncers.clear();
     this.pending.clear();
@@ -317,6 +387,15 @@ function summarizeState(state) {
     const s = String(e.v);
     return e.k[0] + ':' + (s.length > 12 ? s.slice(0, 12) + '…' : s);
   }).join(' ') + ']';
+}
+
+// One line of the on-disk log: "[hh:mm:ss.mmm] KIND     msg  detail". Fixed-width
+// kind column so the file is easy to scan/grep. Newlines in the detail would
+// break the one-event-per-line convention, so collapse them.
+function formatLogLine(e) {
+  const kind = String(e.kind).toUpperCase().padEnd(8);
+  const tail = e.detail ? '  ' + e.detail : '';
+  return ('[' + e.time + '] ' + kind + ' ' + e.msg + tail).replace(/[\r\n]+/g, ' ');
 }
 
 // hh:mm:ss, optionally with .mmm milliseconds.
@@ -613,6 +692,8 @@ class DebugView extends obsidian.ItemView {
     const clearBtn = controls.createEl('button', { text: 'Clear' });
     clearBtn.onclick = () => {
       this.plugin.feed.length = 0;
+      this.plugin.fileLog.length = 0;
+      this.plugin.flushLog(); // truncate the file too, so on-disk matches the panel
       this.listEl.empty();
       this.updateStatus();
     };
