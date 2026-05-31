@@ -117,6 +117,14 @@ The disk log is **diagnostics, not state** — it's the one allowed exception to
 "no files outside the source HTML," and it's entirely behind the `DEBUG` flag, so
 a release build (`DEBUG = false`) writes nothing.
 
+> **Synced-vault caveat.** The log lives under `.obsidian/plugins/…`, which
+> Obsidian Sync replicates by default. If two devices run the `DEBUG` build
+> against the same synced vault they'll each truncate/rewrite `debug.log` on
+> load and may spawn Sync conflict copies (`debug.conflict.log`, which *do*
+> accumulate). It's a dev-only artifact (release builds write nothing), but
+> when developing on a synced vault either exclude `debug.log` in Sync's ignore
+> settings or only run the `DEBUG` build on one device.
+
 ## Tests
 
 ```

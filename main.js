@@ -159,6 +159,10 @@ class HtmlStateSyncPlugin extends obsidian.Plugin {
     this.app.vault.adapter.write(this.logPath, this.logHeader()).then(() => {
       this.logReady = true;
       console.log('[html-state-sync] debug log:', this.logPath);
+      // Drain anything emitted during init — scheduleLogFlush() no-ops until
+      // logReady flips, and the synchronous 'load' event (and any others in a
+      // quiet session) would otherwise sit in the buffer until the next emit.
+      this.scheduleLogFlush();
     }).catch((e) => {
       console.error('[html-state-sync] could not start debug log:', e);
     });
@@ -202,10 +206,12 @@ class HtmlStateSyncPlugin extends obsidian.Plugin {
   }
 
   onunload() {
-    // Flush any buffered log entries before we go (fire-and-forget — onunload
-    // can't await), so the file reflects the final state of the session.
+    // Cancel any pending flush; deliberately do NOT write on unload. On a Hot
+    // Reload the successor instance truncates the file in its own
+    // setupLogFile(), and a fire-and-forget write here would race that and
+    // could resurrect this session's events into the next one. Losing the final
+    // sub-LOG_FLUSH_MS of events is an acceptable trade for "fresh per session".
     if (this.logFlushTimer) { clearTimeout(this.logFlushTimer); this.logFlushTimer = null; }
-    if (this.logReady) this.flushLog();
 
     for (const t of this.debouncers.values()) clearTimeout(t);
     this.debouncers.clear();
